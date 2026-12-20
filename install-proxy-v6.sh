@@ -76,7 +76,7 @@ def number(lo, hi):
     return validate
 
 def yes(label):
-    return input(f"{label} [c/K]: ").strip().lower() in ("c", "co", "có", "y", "yes")
+    return input(f"{label} [y/N]: ").strip().lower() in ("y", "yes")
 
 def iface_value(v):
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", v or ""):
