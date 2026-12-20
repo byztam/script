@@ -13,7 +13,8 @@ trap 'rm -f "$TMP"' EXIT
 cat > "$TMP" <<'PYTHON'
 #!/usr/bin/python3
 import fcntl
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+import fnmatch
 import getpass
 import grp
 import ipaddress as ia
@@ -22,7 +23,9 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
+import struct
 import string
 import subprocess as sp
 import sys
@@ -46,9 +49,9 @@ GUA = ia.IPv6Network("2000::/3")
 def say(msg):
     print(f"{MARK} {msg}", flush=True)
 
-def run(*args, check=True, capture=False, input_text=None):
+def run(*args, check=True, capture=False, input_text=None, timeout=None):
     return sp.run([str(a) for a in args], check=check, text=True,
-                  capture_output=capture, input=input_text)
+                  capture_output=capture, input=input_text, timeout=timeout)
 
 def output(*args):
     return run(*args, capture=True).stdout.strip()
@@ -97,7 +100,8 @@ def main_ip(v):
 
 def gateway(v):
     obj = ia.IPv6Address(v or "")
-    if obj.is_unspecified or obj.is_multicast or obj.is_loopback or "%" in str(obj):
+    if (obj.is_unspecified or obj.is_multicast or obj.is_loopback
+            or obj.ipv4_mapped or "%" in str(obj)):
         raise ValueError("Gateway không hợp lệ; không thêm %interface")
     return str(obj)
 
@@ -143,40 +147,351 @@ def default_ipv6(iface):
             return f'{addr["local"]}/{addr["prefixlen"]}'
     return ""
 
-def default_gateway(iface, main):
-    for route in ip_json("-6", "route", "show", "default", "dev", iface):
-        if route.get("gateway"):
-            return route["gateway"], "default route hiện tại"
+def probe_run(deadline, seconds, *args, check=True):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Hết thời gian tìm gateway")
+    return run(*args, capture=True, check=check, timeout=min(seconds, remaining))
 
+def probe_ip(deadline, *args):
+    result = probe_run(deadline, 1, "ip", "-j", "-N", "-6", *args)
+    return json.loads(result.stdout or "[]")
+
+def config_gateways(config, iface, mac):
+    # Netplan and cloud-init v2 use the same route format. Match the device,
+    # not just the first default route in a multi-interface configuration.
+    network = config.get("network", config)
+    for kind in ("ethernets", "bridges", "bonds", "vlans"):
+        for name, dev in network.get(kind, {}).items():
+            match = dev.get("match", {})
+            if match.get("macaddress", mac).lower() != mac:
+                continue
+            if dev.get("set-name") and dev["set-name"] != iface:
+                continue
+            if not (dev.get("set-name") == iface or match.get("macaddress")
+                    or fnmatch.fnmatchcase(iface, match.get("name", name))):
+                continue
+            if dev.get("gateway6"):
+                yield dev["gateway6"]
+            for route in dev.get("routes", []):
+                if (route.get("to") in ("default", "::/0")
+                        and str(route.get("table", 254)) in ("254", "main")):
+                    yield route.get("via")
+
+def netplan_gateways(iface, mac, deadline):
+    import yaml
+    data = probe_run(deadline, 1, "netplan", "get").stdout
+    try:
+        config = yaml.safe_load(data) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError("Netplan YAML") from exc
+    yield from config_gateways(config, iface, mac)
+
+def networkd_gateways(iface, mac, deadline):
+    # Only inspect the .network file selected by networkd for this link.
+    status = probe_run(deadline, 1, "env", "LC_ALL=C", "SYSTEMD_COLORS=0",
+                       "networkctl", "--no-pager", "status", iface).stdout
+    match = re.search(r"Network File:\s+(/[^\n]+\.network)\s*$", status, re.M)
+    if not match:
+        return
+    content = Path(match[1]).read_text()
+    for section in re.split(r"(?m)^\s*\[", content):
+        kind, _, body = section.partition("]")
+        if kind not in ("Network", "Route"):
+            continue
+        fields = dict(re.findall(r"(?m)^\s*(\w+)\s*=\s*(\S+)", body))
+        if (fields.get("Destination", "::/0") != "::/0"
+                or fields.get("Table", "main") not in ("254", "main")):
+            continue
+        yield from re.findall(r"(?m)^\s*Gateway\s*=\s*(\S+)", body)
+
+def cloud_gateways(iface, mac, deadline):
+    for path in (Path("/run/cloud-init/network-config.json"),
+                 Path("/var/lib/cloud/instance/network-config.json")):
+        if path.is_file():
+            config = json.loads(path.read_text())
+            yield from config_gateways(config, iface, mac)
+            # Cloud-init v1 stores the gateway inside the interface's subnet.
+            for dev in config.get("config", []):
+                if dev.get("name") != iface or dev.get("mac_address", mac).lower() != mac:
+                    continue
+                for subnet in dev.get("subnets", []):
+                    yield subnet.get("gateway")
+
+def metadata_gateways(iface, mac, deadline, main):
     # OpenStack metadata is queried locally on the VPS. Only accept a
     # default gateway for this exact interface and selected IPv6.
-    try:
-        mac = Path("/sys/class/net", iface, "address").read_text().strip().lower()
-        meta = json.loads(output("curl", "--noproxy", "*", "-fsS",
-                                 "--max-time", "3",
-                                 "http://169.254.169.254/openstack/latest/network_data.json"))
-        links = {link.get("id") for link in meta.get("links", [])
-                 if link.get("ethernet_mac_address", "").lower() == mac}
-        for network in meta.get("networks", []):
-            if network.get("link") not in links:
-                continue
-            if not network.get("type", "").startswith("ipv6"):
-                continue
-            if not network.get("ip_address") or ia.IPv6Address(network["ip_address"]) != main.ip:
-                continue
-            for route in network.get("routes", []):
-                if route.get("network") == "::" and route.get("netmask") == "::":
-                    candidate = gateway(route.get("gateway"))
-                    if ia.IPv6Address(candidate) != main.ip:
-                        return candidate, "Cloud Metadata (OpenStack)"
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, sp.SubprocessError):
-        pass
+    meta = json.loads(probe_run(deadline, 3, "curl", "-q", "--noproxy", "*", "-fsS",
+                     "--connect-timeout", "2", "--max-time", "3", "--max-filesize", "1048576",
+                     "http://169.254.169.254/openstack/latest/network_data.json").stdout)
+    links = {link["id"] for link in meta.get("links", [])
+             if link.get("id") and link.get("ethernet_mac_address", "").lower() == mac}
+    for network in meta.get("networks", []):
+        if network.get("link") not in links or not network.get("type", "").startswith("ipv6"):
+            continue
+        if not network.get("ip_address") or ia.IPv6Address(network["ip_address"]) != main.ip:
+            continue
+        for route in network.get("routes", []):
+            if route.get("network") == "::" and route.get("netmask") == "::":
+                yield route.get("gateway")
 
-    # The first usable address is a convention, not a routing guarantee.
-    candidate = main.network.network_address + 1
-    if candidate != main.ip:
-        return str(candidate), "gợi ý theo subnet, chưa xác minh với ISP"
-    return "", ""
+def ra_gateways(iface, mac, deadline):
+    # One Router Solicitation, no ndisc6 dependency. Linux checks ICMPv6
+    # checksums. Validate the receiving link, hop limit and router lifetime.
+    limit = min(deadline, time.monotonic() + 3)
+    index = socket.if_nametoindex(iface)
+    with socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode() + b"\0")
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RECVHOPLIMIT, 1)
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
+        sock.settimeout(max(0.001, limit - time.monotonic()))
+        sock.sendto(struct.pack("!BBHI", 133, 0, 0, 0), ("ff02::2", 0, 0, index))
+        while time.monotonic() < limit:
+            sock.settimeout(max(0.001, limit - time.monotonic()))
+            data, info, _, peer = sock.recvmsg(65535, socket.CMSG_SPACE(4))
+            if (len(data) >= 16 and data[:2] == b"\x86\x00" and data[6:8] != b"\0\0"
+                    and peer[3] == index and ia.IPv6Address(peer[0]).is_link_local
+                    and any(level == socket.IPPROTO_IPV6 and key == socket.IPV6_HOPLIMIT
+                            and value == struct.pack("i", 255) for level, key, value in info)):
+                yield peer[0]
+                return
+
+def neighbor_gateways(iface, mac, deadline):
+    for row in probe_ip(deadline, "neigh", "show", "dev", iface):
+        if row.get("router") and not {"FAILED", "INCOMPLETE"}.intersection(row.get("state", [])):
+            yield row.get("dst")
+
+def undo_ip(kind, args):
+    try:
+        result = run("ip", "-6", kind, "del", *args, capture=True, check=False, timeout=5)
+    except (OSError, sp.TimeoutExpired) as exc:
+        raise RuntimeError(f"Không thể thu hồi {kind} {' '.join(args)}: {exc}") from exc
+    if result.returncode:
+        raise RuntimeError(f"Không thể thu hồi {kind} {' '.join(args)}: {result.stderr.strip()}")
+
+@contextmanager
+def interruptible_probe():
+    # An SSH disconnect or SIGTERM should unwind the temporary network changes.
+    def cancel(signum, frame):
+        raise KeyboardInterrupt
+    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGHUP, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+def add_probe_ip(cleanup, deadline, kind, args, *options):
+    # Do not interrupt a successful add before registering its inverse.
+    signals = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    try:
+        if deadline - time.monotonic() < 0.2:
+            raise TimeoutError("Không đủ thời gian tạo route thử")
+        try:
+            probe_run(deadline, 2, "ip", "-6", kind, "add", *args, *options)
+        except sp.TimeoutExpired:
+            # The kernel may have committed the change before ip timed out.
+            # Recheck the previously unused object before attempting its exact inverse.
+            check = time.monotonic() + 2
+            try:
+                if kind == "addr":
+                    addr = ia.IPv6Interface(args[0])
+                    found = any(a.get("local") == str(addr.ip) and a.get("noprefixroute")
+                                and a.get("prefixlen") == addr.network.prefixlen
+                                for link in probe_ip(check, "addr", "show", "dev", args[-1])
+                                for a in link.get("addr_info", []))
+                elif kind == "route":
+                    dest, _, gw, _, iface, _, _, table = args
+                    found = any(str(r.get("table")) == table and r.get("gateway") == gw
+                                and r.get("dev") == iface and r.get("dst") in (dest, dest.split("/")[0])
+                                for r in probe_ip(check, "route", "show", "table", "all"))
+                else:
+                    found = any(str(r.get("priority")) == args[1] and str(r.get("table")) == args[-1]
+                                for r in probe_ip(check, "rule", "show"))
+            except (OSError, ValueError, sp.SubprocessError) as exc:
+                raise RuntimeError(f"Cần kiểm tra lại {kind} {' '.join(args)} sau timeout") from exc
+            if found:
+                undo_ip(kind, args)
+            raise
+        cleanup.callback(undo_ip, kind, args)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+@contextmanager
+def probe_route(iface, source, gw, dest, deadline, allow_trial):
+    # Never replace a default route. Only the test TCP flow may use the
+    # temporary host route. A pre-existing default must work on its own.
+    with ExitStack() as cleanup:
+        port = str(49152 + secrets.randbelow(16384))
+        flow = ("ipproto", "tcp", "sport", port, "dport", "443")
+        defaults = probe_ip(deadline, "route", "show", "default")
+        if not defaults:
+            if not allow_trial:
+                raise RuntimeError("Default route IPv6 đã biến mất khi kiểm tra")
+            rules = probe_ip(deadline, "rule", "show")
+            routes = probe_ip(deadline, "route", "show", "table", "all")
+            used = {str(r.get("table")) for r in rules + routes}
+            priorities = {str(r.get("priority")) for r in rules}
+            table = next((str(t) for t in range(30000, 31000) if str(t) not in used), None)
+            pref = next((str(p) for p in range(10000, 11000) if str(p) not in priorities), None)
+            if not table or not pref:
+                raise RuntimeError("Không có bảng định tuyến hoặc ưu tiên trống để thử gateway")
+            route = (dest + "/128", "via", gw, "dev", iface, "onlink", "table", table)
+            rule = ("pref", pref, "from", source + "/128", "to", dest + "/128",
+                    *flow, "lookup", table)
+            add_probe_ip(cleanup, deadline, "route", route)
+            add_probe_ip(cleanup, deadline, "rule", rule)
+        elif not any(r.get("dev") == iface and r.get("gateway") == gw for r in defaults):
+            say("Đã có default route IPv6 khác, giữ nguyên cấu hình hiện tại")
+            yield None
+            return
+        selected = probe_ip(deadline, "route", "get", dest, "from", source, *flow)
+        matches = (selected and selected[0].get("dev") == iface
+                   and selected[0].get("gateway") == gw)
+        yield port if matches else None
+
+def verify_gateway(iface, source, gw, deadline, allow_trial=True):
+    for host in ("api64.ipify.org", "icanhazip.com"):
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            # Pin curl to the exact AAAA used for the route check, retaining TLS verification.
+            dns = probe_run(deadline, 1.5, "getent", "ahostsv6", host, check=False)
+            dest = next((row.split()[0] for row in dns.stdout.splitlines() if row.strip()
+                         and ia.IPv6Address(row.split()[0]) in GUA), None)
+            if not dest:
+                say(f"DNS: không tìm thấy IPv6 public cho {host}")
+                continue
+        except (ValueError, sp.TimeoutExpired):
+            say(f"DNS: không phân giải được {host} trong thời gian cho phép")
+            continue
+        try:
+            with probe_route(iface, source, gw, dest, deadline, allow_trial) as port:
+                if not port:
+                    say(f"Đường đi tới {host} không qua {gw} trên {iface}")
+                    continue
+                result = probe_run(deadline, 5, "curl", "-q", "-6", "--noproxy", "*",
+                                   "--interface", source, "--local-port", port,
+                                   "--resolve", f"{host}:443:[{dest}]", "--connect-timeout", "3",
+                                   "--max-time", "5", "-fsS", f"https://{host}", check=False)
+        except sp.CalledProcessError as exc:
+            say(f"Không kiểm tra được route: {exc.stderr.strip()}")
+            return False
+        except sp.TimeoutExpired:
+            say(f"Hết thời gian kiểm tra kết nối tới {host}")
+            continue
+        if result.returncode:
+            reason = {6: "DNS", 7: "kết nối TCP", 22: "HTTP", 28: "timeout",
+                      35: "TLS", 45: "gắn IP/port", 60: "chứng chỉ TLS"}
+            say(f"{host}: lỗi {reason.get(result.returncode, 'curl')} ({result.returncode})")
+            continue
+        try:
+            if str(ia.IPv6Address(result.stdout.strip())) == source:
+                return True
+            say(f"{host}: IPv6 đầu ra khác {source}")
+        except ValueError:
+            say(f"{host}: phản hồi không phải địa chỉ IPv6")
+    return False
+
+def current_gateways(iface, deadline):
+    defaults = probe_ip(deadline, "route", "show", "default")
+    if not defaults:
+        return []
+    gateways = [r["gateway"] for r in defaults if r.get("dev") == iface and r.get("gateway")]
+    if not gateways:
+        raise RuntimeError(f"Đã có default route IPv6 nhưng không có gateway qua {iface}. "
+                           "Kiểm tra card mạng và ip -6 route show default. Không ghi đè route.")
+    return gateways
+
+def gateway_sources(iface, main, deadline):
+    defaults = current_gateways(iface, deadline)
+    if defaults:
+        yield "Default route hiện tại", defaults
+        return
+    mac = Path("/sys/class/net", iface, "address").read_text().strip().lower()
+    sources = (("Netplan", netplan_gateways), ("systemd-networkd", networkd_gateways),
+               ("cloud-init", cloud_gateways), ("OpenStack Metadata", metadata_gateways, main),
+               ("Router Advertisement", ra_gateways), ("IPv6 neighbor", neighbor_gateways))
+    for label, read, *extra in sources:
+        if time.monotonic() >= deadline:
+            return
+        say(f"Đang đọc {label}...")
+        try:
+            candidates = list(read(iface, mac, deadline, *extra))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError,
+                sp.SubprocessError) as exc:
+            say(f"Bỏ qua {label} ({type(exc).__name__})")
+            candidates = []
+        # The kernel may have installed an RA route while we were listening.
+        defaults = current_gateways(iface, deadline)
+        if defaults:
+            yield "Default route hiện tại", defaults
+            return
+        yield label, candidates
+    yield "Địa chỉ dự đoán", [str(main.network.network_address + 1), "fe80::1"]
+
+def default_gateway(iface, main, local, manual=None):
+    started = time.monotonic()
+    deadline = started + (10 if manual else 30)
+    seen = set()
+    try:
+        sources = [("Nhập thủ công", [manual])] if manual else gateway_sources(iface, main, deadline)
+        for label, candidates in sources:
+            for raw in candidates:
+                try:
+                    gw = gateway(raw)
+                except (ValueError, TypeError):
+                    continue
+                if gw in seen or gw in local or gw == str(main.ip):
+                    continue
+                if len(seen) >= 3 or time.monotonic() >= deadline:
+                    return None
+                seen.add(gw)
+                say(f"Thử gateway {gw} trên {iface} ({label})")
+                limit = min(deadline, time.monotonic() + (10 if manual else 5))
+                if verify_gateway(iface, str(main.ip), gw, limit):
+                    say(f"Đã xác minh IPv6 outbound qua {gw} ({label})")
+                    return gw
+    except (TimeoutError, sp.TimeoutExpired):
+        say("Hết thời gian tìm gateway")
+    finally:
+        say(f"Thời gian kiểm tra gateway: {time.monotonic() - started:.2f} giây")
+    return None
+
+def choose_gateway(iface, main):
+    say("Tìm gateway tối đa 30 giây/lần, chưa tính thời gian chờ IPv6 và dọn cấu hình tạm.")
+    say("Có thể thêm IPv6 chính và route thử tạm thời. Không ghi đè default route.")
+    if not yes("Cho phép kiểm tra IPv6 trước khi cài đặt?"):
+        return None
+    manual = None
+    while True:
+        # Release even the temporary primary IP before waiting for user input.
+        with interruptible_probe(), ExitStack() as cleanup:
+            local = existing_v6(iface)
+            if str(main.ip) not in local:
+                args = (str(main), "dev", iface)
+                add_probe_ip(cleanup, time.monotonic() + 5, "addr", args, "noprefixroute")
+            wait_dad({"iface": iface}, {str(main.ip)})
+            verified = default_gateway(iface, main, local, manual)
+        if not verified:
+            say("Chưa xác minh được gateway. Kiểm tra mạng hoặc nhập gateway do ISP cấp.")
+        while True:
+            choice = input(f"Gateway IPv6 [Enter = {verified or 'tìm lại'}, R = tìm lại, 0 = hủy]: ").strip()
+            if choice == "0":
+                return None
+            if not choice and verified:
+                return verified
+            if not choice or choice.lower() == "r":
+                manual = None
+                break
+            try:
+                manual = gateway(choice)
+                if manual == str(main.ip) or manual in local:
+                    raise ValueError("Gateway trùng IPv6 của server")
+                break
+            except ValueError as exc:
+                say(f"Không hợp lệ: {exc}")
 
 def default_ipv4(iface):
     for addr in addr_info(iface, 4):
@@ -271,15 +586,20 @@ def wait_dad(s, wanted):
         time.sleep(1)
     raise RuntimeError("Kiểm tra trùng địa chỉ IPv6 chưa hoàn tất")
 
-def apply(s, pool=True):
+def apply(s, pool=True, rollback=None):
     # Do not replace an existing unrelated route or any IPv4 settings.
     routed = check_route(s)
     current = existing_v6(s["iface"])
     if s["main_ip"] not in current:
-        run("ip", "-6", "addr", "add", s["main_cidr"], "dev", s["iface"])
+        addr = (s["main_cidr"], "dev", s["iface"])
+        run("ip", "-6", "addr", "add", *addr)
+        if rollback is not None:
+            rollback.callback(undo_ip, "addr", addr)
     if not routed:
-        run("ip", "-6", "route", "add", "default", "via", s["gateway"],
-            "dev", s["iface"], "onlink")
+        route = ("default", "via", s["gateway"], "dev", s["iface"], "onlink")
+        run("ip", "-6", "route", "add", *route)
+        if rollback is not None:
+            rollback.callback(undo_ip, "route", route)
     wanted = {s["main_ip"]}
     if pool:
         current = existing_v6(s["iface"])
@@ -321,12 +641,10 @@ def wait_listeners(s):
     raise RuntimeError("Dịch vụ chưa mở đủ số port yêu cầu. Hãy kiểm tra journalctl.")
 
 def test_base(s):
-    out = output("curl", "-6", "--noproxy", "*", "--interface", s["main_ip"],
-                 "--connect-timeout", "5", "--max-time", "15", "-fsS",
-                 "https://api64.ipify.org")
-    if ia.IPv6Address(out) != ia.IPv6Address(s["main_ip"]):
-        raise RuntimeError("IPv6 đầu ra chính không khớp với địa chỉ dự kiến")
-    say(f"Kết nối Internet qua IPv6 chính: THÀNH CÔNG ({out})")
+    if not check_route(s) or not verify_gateway(s["iface"], s["main_ip"], s["gateway"],
+                                                time.monotonic() + 10, allow_trial=False):
+        raise RuntimeError("Không xác minh được kết nối IPv6 qua default route đã áp dụng")
+    say(f"Kết nối Internet qua IPv6 chính: THÀNH CÔNG ({s['main_ip']})")
 
 def test(s):
     for p in dict.fromkeys([s["start"], s["end"]]):
@@ -415,7 +733,7 @@ def install():
         return
     if STATE.exists() or (UNITS / SERVICE).exists() or MANAGER.exists():
         raise RuntimeError("Phát hiện bản cài chưa hoàn chỉnh; không ghi đè cấu hình")
-    for tool in ("ip", "ss", "systemctl", "curl"):
+    for tool in ("ip", "ss", "systemctl", "curl", "getent"):
         if not shutil.which(tool):
             raise RuntimeError(f"Thiếu công cụ {tool}; hãy cài thành phần cần thiết trước")
     release = Path("/etc/os-release").read_text()
@@ -427,14 +745,10 @@ def install():
     say("CÀI ĐẶT PROXY IPv6 - HTTP / HTTPS CONNECT")
     iface = ask("Card mạng", defaults(), iface_value)
     main = ask("Địa chỉ IPv6/CIDR do ISP cấp", default_ipv6(iface), main_ip)
-    suggested_gw, gw_source = default_gateway(iface, main)
-    if suggested_gw:
-        say(f"Gateway gợi ý: {suggested_gw} ({gw_source})")
-    if gw_source.startswith("gợi ý"):
-        say("Gateway ::1 không đúng với mọi ISP. Nhập gateway do ISP cung cấp nếu khác.")
-    gw = ask("Default Gateway IPv6", suggested_gw, gateway)
-    if gw == str(main.ip):
-        raise RuntimeError("Gateway không được trùng với IPv6 của server")
+    gw = choose_gateway(iface, main)
+    if not gw:
+        say("Đã hủy cài đặt.")
+        return
     bind = ask("IPv4 server (địa chỉ lắng nghe)", default_ipv4(iface), ipv4)
     if bind not in {a["local"] for a in addr_info(iface, 4)}:
         raise RuntimeError("IPv4 lắng nghe chưa được gán cho card mạng đã chọn")
@@ -497,25 +811,27 @@ def install():
     if interval:
         say("Xoay IP theo lịch sẽ khởi động lại dịch vụ và ngắt các kết nối đang hoạt động.")
     if not yes("Bạn xác nhận ISP cho phép sử dụng các IPv6 này và đồng ý cài đặt?"):
-        say("Đã hủy. Chưa thay đổi mạng hoặc dịch vụ.")
+        say("Đã hủy. Chưa cài đặt dịch vụ.")
         return
     install_package()
     if not shutil.which("3proxy"):
         raise RuntimeError("Cài đặt 3proxy thất bại")
     grp.getgrnam("proxy")
     s["mapping"] = generate(s)
-    apply(s, pool=False)
-    test_base(s)
-    install_units(s)
-    try:
-        run("systemctl", "start", SERVICE)
-        wait_listeners(s)
-        test(s)
-    except Exception:
-        run("systemctl", "stop", SERVICE, check=False)
-        delete_pool(s, addresses(s))
-        say("Đã dừng dịch vụ vì kiểm tra thất bại. Hãy kiểm tra nhật ký và cấu hình.")
-        raise
+    with ExitStack() as rollback:
+        apply(s, pool=False, rollback=rollback)
+        test_base(s)
+        install_units(s)
+        try:
+            run("systemctl", "start", SERVICE)
+            wait_listeners(s)
+            test(s)
+        except BaseException:
+            run("systemctl", "stop", SERVICE, check=False)
+            delete_pool(s, addresses(s))
+            say("Đã dừng dịch vụ vì kiểm tra thất bại. Hãy kiểm tra nhật ký và cấu hình.")
+            raise
+        rollback.pop_all()
     run("systemctl", "enable", SERVICE)
     if interval:
         run("systemctl", "enable", "--now", TIMER)
